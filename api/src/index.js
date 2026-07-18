@@ -28,9 +28,7 @@ async function ensureUserAndDevice(googlePlayId, deviceId) {
 async function ensureServerRow() {
   // Insert or upsert one server row for 'sg'
   const [[region]] = await db.query('SELECT id FROM regions WHERE code=?', [process.env.REGION_CODE || 'sg']);
-  console.log(region);
-  debugger;
-  if (!region.id) throw new Error('Region sg missing. Seed regions first.');
+  if (!region || !region.id) throw new Error('Region sg missing. Seed regions first.');
 
   const sidecarUrl = process.env.SIDECAR_BASE_URL;
   const publicIp = process.env.SERVER_PUBLIC_IP;
@@ -57,14 +55,31 @@ async function ensureServerRow() {
 }
 
 async function allocateIp(serverId) {
-  // simple allocator: 10.7.1.X, X increments using servers.next_ip_last_octet
-  const [[srv]] = await db.query('SELECT next_ip_last_octet FROM servers WHERE id=? FOR UPDATE', [serverId]);
-  let next = srv.next_ip_last_octet || 10;
-  if (next >= 250) next = 10; // wrap
-  const ip = `10.7.1.${next}`;
-  // advance pointer
-  await db.query('UPDATE servers SET next_ip_last_octet=? WHERE id=?', [next + 1, serverId]);
-  return ip;
+  // simple allocator: 10.7.1.X, X increments using servers.next_ip_last_octet.
+  // Runs on a single dedicated connection inside one transaction so that the
+  // SELECT ... FOR UPDATE row lock and the UPDATE share the same session —
+  // otherwise (on a pool) they could land on different connections and two
+  // concurrent starts could be handed the same IP.
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [[srv]] = await conn.query(
+      'SELECT next_ip_last_octet FROM servers WHERE id=? FOR UPDATE',
+      [serverId]
+    );
+    let next = srv?.next_ip_last_octet || 10;
+    if (next >= 250) next = 10; // wrap
+    const ip = `10.7.1.${next}`;
+    // advance pointer
+    await conn.query('UPDATE servers SET next_ip_last_octet=? WHERE id=?', [next + 1, serverId]);
+    await conn.commit();
+    return ip;
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
+  }
 }
 
 // --- middleware: "auth" by Google Play ID (no JWT) ---
@@ -111,7 +126,7 @@ app.get('/v1/regions', async (_req, res) => {
 app.post('/v1/sessions/start', async (req, res) => {
   const userId = req.userId;
   const deviceId = req.deviceId;
-  console.log({ userId, userId, deviceId });
+  console.log({ userId, deviceId });
   try {
     const [[server]] = await db.query(
       `SELECT * FROM servers WHERE is_active=1 ORDER BY id LIMIT 1`
@@ -129,10 +144,8 @@ app.post('/v1/sessions/start', async (req, res) => {
     const clientPrivateKey = keys.privateKey;
     const clientPublicKey  = keys.publicKey;
 
-    // IP allocate
-    await db.query('START TRANSACTION');
+    // IP allocate (allocateIp manages its own transaction on a dedicated connection)
     const peerIp = await allocateIp(server.id);
-    await db.query('COMMIT');
 
     // Tell sidecar to add peer
     const body = { peerPublicKey: clientPublicKey, peerIp };
@@ -165,15 +178,13 @@ app.post('/v1/sessions/start', async (req, res) => {
       '[Peer]',
       `PublicKey = ${server.server_public_key}`,
       'AllowedIPs = 0.0.0.0/0, ::/0',
-      `Endpoint = ${server.public_ip}:51820`,
+      `Endpoint = ${server.public_ip}:${process.env.WG_ENDPOINT_PORT || 51820}`,
       'PersistentKeepalive = 25'
     ].join('\n');
 
     res.json({ sessionId: r2.insertId, expiresAt: expires.toISOString(), wireguardConfig: config });
   } catch (e) {
     console.error(e);
-    // try rollback
-    try { await db.query('ROLLBACK'); } catch {}
     res.status(500).json({ error: String(e) });
   }
 });
