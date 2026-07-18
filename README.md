@@ -14,7 +14,7 @@ WireGuard server on the fly.
 
 | Service | Path | Role |
 |---------|------|------|
-| **api** | `api/src/index.js` | Auth, session lifecycle, IP allocation, DB access; calls the sidecar. |
+| **api** | `api/src/` | Auth, session lifecycle, IP allocation, DB access; calls the sidecar. Layered into config / db / middleware / services / controllers / routes. |
 | **sidecar** | `sidecar/app.js` | Runs on the host (`network_mode: host`, `NET_ADMIN`). Generates keypairs and adds/removes WireGuard peers. Every request is authenticated with an HMAC-SHA256 signature over the JSON body (`api/src/sign.js`). |
 
 ## How a session works
@@ -43,7 +43,7 @@ security note below — this is identity, not verified authentication.
 
 1. **Database** — create the schema and seed the region:
    ```bash
-   mysql -u root -p < db/schema.sql
+   mysql -u root -p < api/src/db/schema.sql
    ```
 2. **Environment** — copy the example and fill it in:
    ```bash
@@ -90,11 +90,27 @@ cd sidecar && npm install && npm start
 ## Repository layout
 
 ```
-api/src/index.js    API service (Express)
-api/src/sign.js     HMAC request signing
-db/db.js            MySQL connection pool
-db/schema.sql       Database schema + region seed
-sidecar/app.js      Host sidecar (wg key gen + peer management)
-docker-compose.yml  API + sidecar orchestration
-.env.example        Environment variable template
+api/
+  src/
+    config/env.js            Centralized env/config
+    db/pool.js               MySQL connection pool
+    db/schema.sql            Database schema + region seed
+    middleware/
+      auth.js                Header-based auth (scoped to /v1)
+      errorHandler.js        404 + centralized error handler
+    services/                Business logic (no Express)
+      userService.js         Upsert user/device
+      serverService.js       Upsert the server row
+      ipAllocator.js         Atomic client-IP allocation
+      sidecarClient.js       HMAC-signed calls to the sidecar
+      sessionService.js      Start/stop session orchestration
+    controllers/             Thin HTTP handlers
+    routes/index.js          Route wiring
+    utils/hmac.js            HMAC request signing
+    app.js                   Express app assembly
+    index.js                 Server bootstrap
+  Dockerfile
+sidecar/app.js               Host sidecar (wg key gen + peer management)
+docker-compose.yml           API + sidecar orchestration
+.env.example                 Environment variable template
 ```
