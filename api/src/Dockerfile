@@ -1,5 +1,5 @@
 # api/src/Dockerfile
-# Build from repo root context (it will copy api/src and db/ from there)
+# Build from repo root context (package.json lives at the repo root)
 
 FROM node:20-slim AS builder
 WORKDIR /workspace
@@ -24,18 +24,11 @@ WORKDIR /usr/src/app
 COPY --from=builder /workspace/package*.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-# copy app source (from repo's api/src)
-COPY --from=builder /workspace/api/src ./ 
-
-# copy db folder into /usr/db so imports like '../../db/db.js' resolve to /usr/db/db.js
-COPY --from=builder /workspace/db /usr/db
-
-# create a symlink so modules required by /usr/db/db.js resolve correctly:
-# /usr/db/node_modules -> /usr/src/app/node_modules
-RUN mkdir -p /usr/db && ln -s /usr/src/app/node_modules /usr/db/node_modules || true
+# copy app source (from repo's api/src) — this now includes src/db, src/config, etc.
+COPY --from=builder /workspace/api/src ./
 
 # ensure permissions
-RUN chown -R appuser:appgroup /usr/src/app /usr/db
+RUN chown -R appuser:appgroup /usr/src/app
 
 ENV NODE_ENV=production
 EXPOSE 4000
